@@ -40,16 +40,26 @@ O projeto e dividido em duas partes: um backend em Python com Flask, responsavel
 |   |   `-- favicon.png
 |   |-- src/
 |   |   |-- components/
+|   |   |   |-- layout/
+|   |   |   |   `-- AppHeader.tsx
+|   |   |   |-- ui/             (Button, Card, PageHeader, StatTile, Badge, Table, Form, Chart...)
+|   |   |   |-- FileHistory.tsx
 |   |   |   |-- FileUploader.tsx
 |   |   |   |-- FinancialControl.tsx
 |   |   |   |-- PayrollChart.tsx
-|   |   |   `-- PayrollDetail.tsx
+|   |   |   |-- PayrollDetail.tsx
+|   |   |   `-- PayrollSidebar.tsx
+|   |   |-- context/
+|   |   |   `-- PrivacyContext.tsx
 |   |   |-- hooks/
 |   |   |   `-- useLocalStorage.ts
 |   |   |-- services/
 |   |   |   |-- api.ts
 |   |   |   `-- gemini.ts
 |   |   |-- utils/
+|   |   |   |-- cx.ts
+|   |   |   |-- format.ts
+|   |   |   |-- payroll.ts
 |   |   |   `-- xmlParser.ts
 |   |   |-- App.tsx
 |   |   |-- index.css

@@ -1,12 +1,17 @@
-import React, { useState, useMemo } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import {
-  Plus, Trash2, TrendingUp, TrendingDown, Wallet, ChevronLeft, ChevronRight,
-  Briefcase, ShoppingCart, DollarSign, Repeat,
+  AlertCircle, Banknote, ChevronLeft, ChevronRight, Plus, Receipt, Repeat, TrendingDown, TrendingUp, Wallet,
 } from 'lucide-react';
-import { Holerite, MonthFinancial, FinancialEntry, RecurringEntry } from '../types';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { FinancialEntry, Holerite, MonthFinancial, RecurringEntry } from '../types';
+import { usePrivacy } from '../context/PrivacyContext';
+import { formatCompact, pluralize } from '../utils/format';
+import { findByPeriod, getNetPay, MONTHS } from '../utils/payroll';
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell,
-} from 'recharts';
+  axisTick, chartInitialSize, Badge, Button, Card, CardBody, CardHeader, chartColors, ChartLegend, ChartTooltipCard,
+  ConfirmDeleteButton, EmptyState, Field, IconButton, Input, PageHeader, SegmentedControl, StatGrid,
+  StatTile, Switch, Tone, toneText,
+} from './ui';
 
 interface FinancialControlProps {
   holerites: Holerite[];
@@ -14,35 +19,97 @@ interface FinancialControlProps {
   setFinancialData: React.Dispatch<React.SetStateAction<MonthFinancial[]>>;
   recurringData: RecurringEntry[];
   setRecurringData: React.Dispatch<React.SetStateAction<RecurringEntry[]>>;
-  hideValues?: boolean;
 }
 
-const MONTHS = [
-  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
-  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
-];
+type EntryType = 'income' | 'expense';
+type ActiveRecurring = RecurringEntry & { currentInstallment: number };
 
-const fmt = (v: number) =>
-  v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const sum = (list: { value: number }[]) => list.reduce((s, e) => s + e.value, 0);
+
+function recurringForMonth(recurring: RecurringEntry[], monthIdx: number, year: number): ActiveRecurring[] {
+  const currentAbs = year * 12 + monthIdx;
+  return recurring
+    .map(r => {
+      const diff = currentAbs - (r.startYear * 12 + r.startMonth);
+      if (diff < 0 || diff >= r.installments) return null;
+      return { ...r, currentInstallment: diff + 1 };
+    })
+    .filter((r): r is ActiveRecurring => r !== null);
+}
+
+function EntryList({ title, icon, tone, entries, recurring, total, emptyText, onRemove, onRemoveRecurring }: {
+  title: string;
+  icon: React.ReactNode;
+  tone: Tone;
+  entries: FinancialEntry[];
+  recurring: ActiveRecurring[];
+  total: number;
+  emptyText: string;
+  onRemove: (id: string) => void;
+  onRemoveRecurring: (id: string) => void;
+}) {
+  const { money } = usePrivacy();
+  const isEmpty = entries.length === 0 && recurring.length === 0;
+
+  const row = (key: string, description: string, value: number, meta: React.ReactNode, remove: React.ReactNode) => (
+    <li key={key} className="flex items-center justify-between gap-3 px-5 py-3 transition-colors hover:bg-slate-50/70">
+      <div className="min-w-0">
+        <p className="truncate text-sm font-medium text-slate-800">{description}</p>
+        {meta}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <span className={`text-sm font-semibold tabular-nums ${toneText[tone]}`}>{money(value)}</span>
+        {remove}
+      </div>
+    </li>
+  );
+
+  return (
+    <Card className="flex flex-col">
+      <CardHeader title={title} icon={icon} iconTone={tone} action={<Badge tone={tone}>{money(total)}</Badge>} />
+      {isEmpty ? (
+        <EmptyState compact title={emptyText} description="Use o formulário acima para adicionar." />
+      ) : (
+        <ul className="divide-y divide-slate-100">
+          {entries.map(e =>
+            row(e.id, e.description, e.value, null,
+              <ConfirmDeleteButton label={`Excluir ${e.description}`} onConfirm={() => onRemove(e.id)} />),
+          )}
+          {recurring.map(r =>
+            row(r.id, r.description, r.value,
+              <Badge tone="brand" icon={<Repeat />} className="mt-1">
+                Parcela {r.currentInstallment}/{r.installments}
+              </Badge>,
+              <ConfirmDeleteButton
+                label={`Excluir todas as parcelas de ${r.description}`}
+                confirmLabel="Excluir todas?"
+                onConfirm={() => onRemoveRecurring(r.id)}
+              />),
+          )}
+        </ul>
+      )}
+    </Card>
+  );
+}
 
 const FinancialControl: React.FC<FinancialControlProps> = ({
-  holerites, financialData, setFinancialData, recurringData, setRecurringData, hideValues = false,
+  holerites, financialData, setFinancialData, recurringData, setRecurringData,
 }) => {
+  const { money, hidden } = usePrivacy();
+  const formId = useId();
   const now = new Date();
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth());
   const [selectedYear, setSelectedYear] = useState(now.getFullYear());
   const [newDesc, setNewDesc] = useState('');
   const [newValue, setNewValue] = useState('');
-  const [newType, setNewType] = useState<'income' | 'expense'>('income');
+  const [newType, setNewType] = useState<EntryType>('income');
   const [isRecurring, setIsRecurring] = useState(false);
   const [newInstallments, setNewInstallments] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [confirmDeleteRecurringId, setConfirmDeleteRecurringId] = useState<string | null>(null);
-
-  const mask = (v: number) => hideValues ? 'R$ ••••••' : fmt(v);
+  const [error, setError] = useState<{ field: 'desc' | 'value' | 'installments'; message: string } | null>(null);
 
   const monthName = MONTHS[selectedMonth];
   const yearStr = String(selectedYear);
+  const period = `${monthName}/${yearStr}`;
 
   const navigate = (dir: -1 | 1) => {
     let m = selectedMonth + dir;
@@ -53,467 +120,305 @@ const FinancialControl: React.FC<FinancialControlProps> = ({
     setSelectedYear(y);
   };
 
-  // Salary from imported holerites for the selected month
-  const monthHolerite = holerites.find(
-    h => h.mes === monthName && h.ano === yearStr
-  );
-  const salaryBase = useMemo(() => {
-    if (!monthHolerite) return 0;
-    const liq = monthHolerite.totais.liquido || 0;
-    const adiant = monthHolerite.lancamentos.find(
-      l => l.descricao.toUpperCase() === 'ADIANTAMENTO SALARIAL'
-    );
-    return adiant ? liq + adiant.valor : liq;
-  }, [monthHolerite]);
+  const monthHolerite = findByPeriod(holerites, monthName, yearStr);
+  const salary = monthHolerite ? getNetPay(monthHolerite) : 0;
 
-  // Get or create month financial data
-  const monthData = financialData.find(
-    d => d.month === monthName && d.year === yearStr
-  );
-  const entries = monthData?.entries || [];
+  const entries = financialData.find(d => d.month === monthName && d.year === yearStr)?.entries || [];
+  const activeRecurring = recurringForMonth(recurringData, selectedMonth, selectedYear);
 
-  const addEntry = () => {
-    const parsed = parseFloat(newValue.replace(',', '.'));
-    if (!newDesc.trim() || isNaN(parsed) || parsed <= 0) return;
+  const incomes = entries.filter(e => e.type === 'income');
+  const expenses = entries.filter(e => e.type === 'expense');
+  const recurringIncomes = activeRecurring.filter(r => r.type === 'income');
+  const recurringExpenses = activeRecurring.filter(r => r.type === 'expense');
+  const totalIncome = sum(incomes) + sum(recurringIncomes);
+  const totalExpense = sum(expenses) + sum(recurringExpenses);
+  const balance = salary + totalIncome - totalExpense;
+
+  const addEntry = (event: React.FormEvent) => {
+    event.preventDefault();
+    const description = newDesc.trim();
+    const raw = newValue.trim();
+    // "1.234,56" (pt-BR) ou "1234.56"
+    const parsed = parseFloat(raw.includes(',') ? raw.replace(/\./g, '').replace(',', '.') : raw);
+
+    if (!description) {
+      setError({ field: 'desc', message: 'Informe uma descrição para o lançamento.' });
+      return;
+    }
+    if (isNaN(parsed) || parsed <= 0) {
+      setError({ field: 'value', message: 'Informe um valor maior que zero, ex.: 150,90.' });
+      return;
+    }
 
     if (isRecurring) {
-      const inst = parseInt(newInstallments);
-      if (isNaN(inst) || inst < 2 || inst > 120) return;
-      const recurring: RecurringEntry = {
+      const installments = parseInt(newInstallments);
+      if (isNaN(installments) || installments < 2 || installments > 120) {
+        setError({ field: 'installments', message: 'Recorrências precisam ter entre 2 e 120 parcelas.' });
+        return;
+      }
+      setRecurringData(prev => [...prev, {
         id: crypto.randomUUID(),
-        description: newDesc.trim(),
+        description,
         value: parsed,
         type: newType,
         startMonth: selectedMonth,
         startYear: selectedYear,
-        installments: inst,
-      };
-      setRecurringData(prev => [...prev, recurring]);
+        installments,
+      }]);
     } else {
-      const entry: FinancialEntry = {
-        id: crypto.randomUUID(),
-        description: newDesc.trim(),
-        value: parsed,
-        type: newType,
-      };
+      const entry: FinancialEntry = { id: crypto.randomUUID(), description, value: parsed, type: newType };
       setFinancialData(prev => {
-        const existing = prev.find(d => d.month === monthName && d.year === yearStr);
-        if (existing) {
-          return prev.map(d =>
-            d.month === monthName && d.year === yearStr
-              ? { ...d, entries: [...d.entries, entry] }
-              : d
-          );
-        }
-        return [...prev, { month: monthName, year: yearStr, entries: [entry] }];
+        const exists = prev.some(d => d.month === monthName && d.year === yearStr);
+        if (!exists) return [...prev, { month: monthName, year: yearStr, entries: [entry] }];
+        return prev.map(d =>
+          d.month === monthName && d.year === yearStr ? { ...d, entries: [...d.entries, entry] } : d,
+        );
       });
     }
+    setError(null);
     setNewDesc('');
     setNewValue('');
     setNewInstallments('');
   };
 
   const removeEntry = (entryId: string) => {
-    if (confirmDeleteId !== entryId) {
-      setConfirmDeleteId(entryId);
-      return;
-    }
-    setConfirmDeleteId(null);
     setFinancialData(prev =>
-      prev.map(d =>
-        d.month === monthName && d.year === yearStr
-          ? { ...d, entries: d.entries.filter(e => e.id !== entryId) }
-          : d
-      ).filter(d => d.entries.length > 0)
+      prev
+        .map(d => (d.month === monthName && d.year === yearStr ? { ...d, entries: d.entries.filter(e => e.id !== entryId) } : d))
+        .filter(d => d.entries.length > 0),
     );
   };
 
   const removeRecurring = (recurringId: string) => {
-    if (confirmDeleteRecurringId !== recurringId) {
-      setConfirmDeleteRecurringId(recurringId);
-      return;
-    }
-    setConfirmDeleteRecurringId(null);
     setRecurringData(prev => prev.filter(r => r.id !== recurringId));
   };
 
-  // Compute which recurring entries apply to a given month/year
-  const getRecurringForMonth = (monthIdx: number, year: number) => {
-    return recurringData
-      .map(r => {
-        const startAbs = r.startYear * 12 + r.startMonth;
-        const currentAbs = year * 12 + monthIdx;
-        const diff = currentAbs - startAbs;
-        if (diff < 0 || diff >= r.installments) return null;
-        return { ...r, currentInstallment: diff + 1 };
-      })
-      .filter((r): r is RecurringEntry & { currentInstallment: number } => r !== null);
-  };
-
-  const activeRecurring = getRecurringForMonth(selectedMonth, selectedYear);
-
-  const incomes = entries.filter(e => e.type === 'income');
-  const expenses = entries.filter(e => e.type === 'expense');
-  const recurringIncomes = activeRecurring.filter(r => r.type === 'income');
-  const recurringExpenses = activeRecurring.filter(r => r.type === 'expense');
-  const totalIncome = incomes.reduce((s, e) => s + e.value, 0) + recurringIncomes.reduce((s, r) => s + r.value, 0);
-  const totalExpense = expenses.reduce((s, e) => s + e.value, 0) + recurringExpenses.reduce((s, r) => s + r.value, 0);
-  const totalReceived = salaryBase + totalIncome;
-  const balance = totalReceived - totalExpense;
-
-  // Chart data for overview (last 6 months)
   const chartData = useMemo(() => {
-    const data: { name: string; receita: number; gasto: number }[] = [];
+    const data: { name: string; label: string; receita: number; gasto: number }[] = [];
     for (let i = 5; i >= 0; i--) {
       let m = selectedMonth - i;
       let y = selectedYear;
       if (m < 0) { m += 12; y--; }
       const mName = MONTHS[m];
       const yStr = String(y);
-      const h = holerites.find(x => x.mes === mName && x.ano === yStr);
-      let sal = 0;
-      if (h) {
-        const liq = h.totais.liquido || 0;
-        const ad = h.lancamentos.find(l => l.descricao.toUpperCase() === 'ADIANTAMENTO SALARIAL');
-        sal = ad ? liq + ad.valor : liq;
-      }
-      const fd = financialData.find(d => d.month === mName && d.year === yStr);
-      const monthRecurring = getRecurringForMonth(m, y);
-      const inc = (fd?.entries || []).filter(e => e.type === 'income').reduce((s, e) => s + e.value, 0)
-        + monthRecurring.filter(r => r.type === 'income').reduce((s, r) => s + r.value, 0);
-      const exp = (fd?.entries || []).filter(e => e.type === 'expense').reduce((s, e) => s + e.value, 0)
-        + monthRecurring.filter(r => r.type === 'expense').reduce((s, r) => s + r.value, 0);
-      data.push({ name: `${mName.substring(0, 3)}/${yStr.slice(2)}`, receita: sal + inc, gasto: exp });
+      const h = findByPeriod(holerites, mName, yStr);
+      const monthEntries = financialData.find(d => d.month === mName && d.year === yStr)?.entries || [];
+      const monthRecurring = recurringForMonth(recurringData, m, y);
+      const income = sum(monthEntries.filter(e => e.type === 'income')) + sum(monthRecurring.filter(r => r.type === 'income'));
+      const expense = sum(monthEntries.filter(e => e.type === 'expense')) + sum(monthRecurring.filter(r => r.type === 'expense'));
+      data.push({
+        name: `${mName.substring(0, 3)}/${yStr.slice(2)}`,
+        label: `${mName}/${yStr}`,
+        receita: (h ? getNetPay(h) : 0) + income,
+        gasto: expense,
+      });
     }
     return data;
   }, [selectedMonth, selectedYear, holerites, financialData, recurringData]);
 
-  const ChartTooltip = ({ active, payload, label }: any) => {
-    if (active && payload?.length) {
-      return (
-        <div className="bg-white p-3 border border-slate-200 shadow-lg rounded-lg text-sm">
-          <p className="font-semibold text-slate-700 mb-1">{label}</p>
-          {payload.map((p: any) => (
-            <p key={p.dataKey} style={{ color: p.color }} className="font-medium">
-              {p.dataKey === 'receita' ? 'Receita' : 'Gasto'}: {hideValues ? 'R$ ••••••' : fmt(p.value)}
-            </p>
-          ))}
-        </div>
-      );
-    }
-    return null;
+  const ChartTooltip = ({ active, payload }: any) => {
+    if (!active || !payload?.length) return null;
+    const d = payload[0].payload;
+    return (
+      <ChartTooltipCard
+        title={d.label}
+        rows={[
+          { label: 'Receita', value: money(d.receita), color: chartColors.income },
+          { label: 'Gastos', value: money(d.gasto), color: chartColors.expense },
+        ]}
+      />
+    );
   };
 
+  const errorId = `${formId}-error`;
+  const fieldError = (field: 'desc' | 'value' | 'installments') =>
+    error?.field === field ? { 'aria-invalid': true as const, 'aria-describedby': errorId } : {};
+
   return (
-    <div className="animate-fade-in space-y-6 pb-12">
-
-      {/* Month Navigator */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-        <div className="bg-slate-900 px-6 py-4 flex justify-between items-center text-white">
-          <div className="flex items-center gap-3">
-            <div className="bg-slate-800 p-2 rounded-lg">
-              <Wallet className="w-5 h-5 text-indigo-400" />
+    <div className="space-y-6">
+      <Card>
+        <PageHeader
+          icon={<Wallet />}
+          title="Controle financeiro"
+          subtitle="Gestão mensal de receitas e despesas"
+          actions={
+            <div className="flex w-full items-center justify-between gap-1 rounded-lg bg-white/5 p-1 ring-1 ring-white/10 ring-inset sm:w-auto">
+              <IconButton variant="inverse" size="sm" label="Mês anterior" icon={<ChevronLeft />} onClick={() => navigate(-1)} />
+              <span aria-live="polite" className="min-w-36 text-center text-sm font-semibold tabular-nums">
+                {monthName} {yearStr}
+              </span>
+              <IconButton variant="inverse" size="sm" label="Próximo mês" icon={<ChevronRight />} onClick={() => navigate(1)} />
             </div>
-            <div>
-              <h1 className="text-lg font-bold tracking-wide">CONTROLE FINANCEIRO</h1>
-              <p className="text-xs text-slate-400 uppercase tracking-widest">Gestão mensal de receitas e despesas</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <button onClick={() => navigate(-1)} className="p-2 hover:bg-slate-800 rounded-lg transition-colors">
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-            <span className="text-sm font-semibold min-w-[140px] text-center">{monthName} / {yearStr}</span>
-            <button onClick={() => navigate(1)} className="p-2 hover:bg-slate-800 rounded-lg transition-colors">
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </div>
-        </div>
+          }
+        />
+        <StatGrid columns={4}>
+          <StatTile
+            label="Salário líquido"
+            icon={<Banknote />}
+            tone={monthHolerite ? 'brand' : 'neutral'}
+            value={monthHolerite ? money(salary) : <span className="text-slate-400">—</span>}
+            meta={monthHolerite ? `Do holerite de ${period}` : 'Importe o holerite deste mês'}
+          />
+          <StatTile
+            label="Receitas extras"
+            icon={<TrendingUp className="text-emerald-600" />}
+            tone="income"
+            value={money(totalIncome)}
+            meta={pluralize(incomes.length + recurringIncomes.length, 'lançamento', 'lançamentos')}
+          />
+          <StatTile
+            label="Total de gastos"
+            icon={<TrendingDown className="text-rose-600" />}
+            tone="expense"
+            value={money(totalExpense)}
+            meta={pluralize(expenses.length + recurringExpenses.length, 'lançamento', 'lançamentos')}
+          />
+          <StatTile
+            label="Saldo do mês"
+            icon={<Wallet />}
+            tone={balance >= 0 ? 'income' : 'expense'}
+            emphasis
+            value={money(balance)}
+            meta="Salário + receitas − gastos"
+          />
+        </StatGrid>
+      </Card>
 
-        {/* Summary Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
-          <div className="p-5">
-            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1.5">
-              <DollarSign className="w-3.5 h-3.5" /> Salário Base
-            </p>
-            <p className={`text-xl font-bold ${salaryBase > 0 ? 'text-indigo-600' : 'text-slate-400'}`}>
-              {salaryBase > 0 ? mask(salaryBase) : (hideValues ? 'R$ ••••••' : 'Sem dados')}
-            </p>
-            {!monthHolerite && !hideValues && (
-              <p className="text-[10px] text-slate-400 mt-1">Importe o holerite deste mês</p>
-            )}
-          </div>
-          <div className="p-5">
-            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1.5">
-              <TrendingUp className="w-3.5 h-3.5 text-emerald-500" /> Receitas Extras
-            </p>
-            <p className="text-xl font-bold text-emerald-600">{mask(totalIncome)}</p>
-            <p className="text-[10px] text-slate-400 mt-1">{incomes.length + recurringIncomes.length} lançamento(s)</p>
-          </div>
-          <div className="p-5">
-            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1.5">
-              <TrendingDown className="w-3.5 h-3.5 text-red-500" /> Total Gastos
-            </p>
-            <p className="text-xl font-bold text-red-600">{mask(totalExpense)}</p>
-            <p className="text-[10px] text-slate-400 mt-1">{expenses.length + recurringExpenses.length} lançamento(s)</p>
-          </div>
-          <div className={`p-5 ${balance >= 0 ? 'bg-emerald-50/50' : 'bg-red-50/50'}`}>
-            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1.5">
-              <Wallet className="w-3.5 h-3.5" /> Saldo do Mês
-            </p>
-            <p className={`text-2xl font-bold ${balance >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
-              {mask(balance)}
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Chart */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
-        <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-4">Visão dos Últimos 6 Meses</h3>
-        <div className="h-56">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} barGap={4}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-              <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#94A3B8' }} />
-              <YAxis tick={{ fontSize: 11, fill: '#94A3B8' }} tickFormatter={v => hideValues ? '••' : `${(v / 1000).toFixed(0)}k`} />
-              <Tooltip content={<ChartTooltip />} />
-              <Bar dataKey="receita" radius={[4, 4, 0, 0]} maxBarSize={32}>
-                {chartData.map((_, i) => (
-                  <Cell key={`r-${i}`} fill="#10B981" />
-                ))}
-              </Bar>
-              <Bar dataKey="gasto" radius={[4, 4, 0, 0]} maxBarSize={32}>
-                {chartData.map((_, i) => (
-                  <Cell key={`g-${i}`} fill="#F43F5E" />
-                ))}
-              </Bar>
+      <Card>
+        <CardHeader
+          title="Últimos 6 meses"
+          description="Receita total (salário + extras) comparada aos gastos."
+          action={
+            <span className="hidden sm:block">
+              <ChartLegend items={[
+                { label: 'Receita', color: chartColors.income },
+                { label: 'Gastos', color: chartColors.expense },
+              ]} />
+            </span>
+          }
+        />
+        <div className="h-64 px-3 pt-5 pb-3">
+          <ResponsiveContainer initialDimension={chartInitialSize} width="100%" height="100%">
+            <BarChart data={chartData} barGap={4} margin={{ top: 0, right: 8, left: 0, bottom: 0 }}>
+              <CartesianGrid vertical={false} stroke={chartColors.grid} strokeDasharray="3 3" />
+              <XAxis dataKey="name" tick={axisTick} axisLine={false} tickLine={false} />
+              <YAxis
+                width={44}
+                tick={axisTick}
+                axisLine={false}
+                tickLine={false}
+                tickFormatter={v => (hidden ? '••' : formatCompact(v))}
+              />
+              <Tooltip content={<ChartTooltip />} cursor={{ fill: chartColors.cursor }} />
+              <Bar dataKey="receita" fill={chartColors.income} radius={[4, 4, 0, 0]} maxBarSize={28} />
+              <Bar dataKey="gasto" fill={chartColors.expense} radius={[4, 4, 0, 0]} maxBarSize={28} />
             </BarChart>
           </ResponsiveContainer>
         </div>
-        <div className="flex items-center justify-center gap-6 mt-3 text-xs text-slate-500">
-          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Receita Total</span>
-          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-rose-500" /> Gastos</span>
+        <div className="flex justify-center pb-4 sm:hidden">
+          <ChartLegend items={[
+            { label: 'Receita', color: chartColors.income },
+            { label: 'Gastos', color: chartColors.expense },
+          ]} />
         </div>
-      </div>
+      </Card>
 
-      {/* Add Entry Form */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
-        <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-4">Novo Lançamento</h3>
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-col sm:flex-row gap-3">
-            <div className="flex gap-2">
-              <button
-                onClick={() => setNewType('income')}
-                className={`px-3 py-2 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
-                  newType === 'income'
-                    ? 'bg-emerald-600 text-white shadow-md'
-                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
-                }`}
-              >
-                <Briefcase className="w-3.5 h-3.5" /> Receita
-              </button>
-              <button
-                onClick={() => setNewType('expense')}
-                className={`px-3 py-2 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
-                  newType === 'expense'
-                    ? 'bg-red-600 text-white shadow-md'
-                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
-                }`}
-              >
-                <ShoppingCart className="w-3.5 h-3.5" /> Gasto
-              </button>
-              <button
-                onClick={() => setIsRecurring(v => !v)}
-                className={`px-3 py-2 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
-                  isRecurring
-                    ? 'bg-indigo-600 text-white shadow-md'
-                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
-                }`}
-              >
-                <Repeat className="w-3.5 h-3.5" /> Recorrente
-              </button>
+      <Card>
+        <CardHeader title="Novo lançamento" description={`Será registrado em ${period}.`} />
+        <CardBody>
+          <form onSubmit={addEntry} noValidate className="space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:flex lg:items-end">
+              <Field label="Tipo" className="lg:w-56">
+                <SegmentedControl<EntryType>
+                  label="Tipo do lançamento"
+                  value={newType}
+                  onChange={setNewType}
+                  options={[
+                    { value: 'income', label: 'Receita', icon: <TrendingUp />, activeClass: 'text-emerald-700' },
+                    { value: 'expense', label: 'Gasto', icon: <Receipt />, activeClass: 'text-rose-700' },
+                  ]}
+                  className="w-full"
+                />
+              </Field>
+              <Field label="Descrição" htmlFor={`${formId}-desc`} className="lg:flex-1">
+                <Input
+                  id={`${formId}-desc`}
+                  placeholder={newType === 'expense' ? 'Ex.: Aluguel, mercado' : 'Ex.: Freelance, bônus'}
+                  value={newDesc}
+                  onChange={e => setNewDesc(e.target.value)}
+                  {...fieldError('desc')}
+                />
+              </Field>
+              <Field label="Valor (R$)" htmlFor={`${formId}-value`} className="lg:w-36">
+                <Input
+                  id={`${formId}-value`}
+                  inputMode="decimal"
+                  placeholder="0,00"
+                  value={newValue}
+                  onChange={e => setNewValue(e.target.value)}
+                  className="tabular-nums"
+                  {...fieldError('value')}
+                />
+              </Field>
+              {isRecurring && (
+                <Field label="Parcelas" htmlFor={`${formId}-installments`} className="lg:w-28">
+                  <Input
+                    id={`${formId}-installments`}
+                    inputMode="numeric"
+                    placeholder="2 a 120"
+                    value={newInstallments}
+                    onChange={e => setNewInstallments(e.target.value)}
+                    className="tabular-nums"
+                    {...fieldError('installments')}
+                  />
+                </Field>
+              )}
+              <Button type="submit" className="sm:col-span-2 lg:col-span-1">
+                <Plus /> Adicionar
+              </Button>
             </div>
-            <input
-              type="text"
-              placeholder="Descrição (ex: Freelance, Aluguel...)"
-              value={newDesc}
-              onChange={e => setNewDesc(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && addEntry()}
-              className="flex-1 px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-            />
-            <input
-              type="text"
-              inputMode="decimal"
-              placeholder="Valor (R$)"
-              value={newValue}
-              onChange={e => setNewValue(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && addEntry()}
-              className="w-full sm:w-32 px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-            />
-            {isRecurring && (
-              <input
-                type="text"
-                inputMode="numeric"
-                placeholder="Parcelas"
-                value={newInstallments}
-                onChange={e => setNewInstallments(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && addEntry()}
-                className="w-full sm:w-24 px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-              />
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
+              <Switch checked={isRecurring} onChange={setIsRecurring} label="Lançamento recorrente" />
+              {isRecurring && (
+                <p className="text-sm text-slate-500">
+                  Repete mensalmente a partir de {period}, pelo número de parcelas informado.
+                </p>
+              )}
+            </div>
+
+            {error && (
+              <p id={errorId} role="alert" className="flex items-center gap-1.5 text-sm text-rose-700">
+                <AlertCircle className="size-4 shrink-0" /> {error.message}
+              </p>
             )}
-            <button
-              onClick={addEntry}
-              className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-semibold hover:bg-indigo-700 transition-all shadow-sm flex items-center gap-1.5 justify-center"
-            >
-              <Plus className="w-4 h-4" /> Adicionar
-            </button>
-          </div>
-          {isRecurring && (
-            <p className="text-[11px] text-indigo-500 flex items-center gap-1.5">
-              <Repeat className="w-3 h-3" />
-              O valor será lançado automaticamente nos próximos meses a partir de {monthName}/{yearStr}.
-            </p>
-          )}
-        </div>
-      </div>
+          </form>
+        </CardBody>
+      </Card>
 
-      {/* Entries Lists */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-
-        {/* Incomes */}
-        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden flex flex-col">
-          <div className="px-5 py-3 border-b border-slate-100 bg-emerald-50/30 flex justify-between items-center">
-            <h3 className="font-bold text-slate-700 flex items-center gap-2">
-              <TrendingUp className="w-4 h-4 text-emerald-500" /> Receitas Extras
-            </h3>
-            <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
-              {mask(totalIncome)}
-            </span>
-          </div>
-          {incomes.length === 0 && recurringIncomes.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-400">
-              Nenhuma receita extra adicionada
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-50">
-              {incomes.map(e => (
-                <div key={e.id} className="flex items-center justify-between px-5 py-3 hover:bg-slate-50 transition-colors">
-                  <div>
-                    <p className="text-sm font-medium text-slate-700">{e.description}</p>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-sm font-bold text-emerald-600">{mask(e.value)}</span>
-                    <button
-                      onClick={() => removeEntry(e.id)}
-                      onBlur={() => setConfirmDeleteId(null)}
-                      className={`p-1 rounded transition-all text-xs font-medium ${
-                        confirmDeleteId === e.id
-                          ? 'bg-red-600 text-white px-2'
-                          : 'text-slate-300 hover:text-red-500'
-                      }`}
-                    >
-                      {confirmDeleteId === e.id ? 'Confirmar?' : <Trash2 className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {recurringIncomes.map(r => (
-                <div key={r.id} className="flex items-center justify-between px-5 py-3 hover:bg-slate-50 transition-colors bg-indigo-50/20">
-                  <div className="flex items-center gap-2">
-                    <Repeat className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
-                    <div>
-                      <p className="text-sm font-medium text-slate-700">{r.description}</p>
-                      <p className="text-[10px] text-indigo-500 font-medium">Parcela {r.currentInstallment}/{r.installments}</p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-sm font-bold text-emerald-600">{mask(r.value)}</span>
-                    <button
-                      onClick={() => removeRecurring(r.id)}
-                      onBlur={() => setConfirmDeleteRecurringId(null)}
-                      className={`p-1 rounded transition-all text-xs font-medium ${
-                        confirmDeleteRecurringId === r.id
-                          ? 'bg-red-600 text-white px-2'
-                          : 'text-slate-300 hover:text-red-500'
-                      }`}
-                      title={confirmDeleteRecurringId === r.id ? 'Confirmar exclusão de todas as parcelas' : 'Excluir recorrência'}
-                    >
-                      {confirmDeleteRecurringId === r.id ? 'Excluir todas?' : <Trash2 className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Expenses */}
-        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden flex flex-col">
-          <div className="px-5 py-3 border-b border-slate-100 bg-red-50/30 flex justify-between items-center">
-            <h3 className="font-bold text-slate-700 flex items-center gap-2">
-              <TrendingDown className="w-4 h-4 text-red-500" /> Gastos
-            </h3>
-            <span className="text-xs font-bold text-red-600 bg-red-50 px-2 py-0.5 rounded-full">
-              {mask(totalExpense)}
-            </span>
-          </div>
-          {expenses.length === 0 && recurringExpenses.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-400">
-              Nenhum gasto adicionado
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-50">
-              {expenses.map(e => (
-                <div key={e.id} className="flex items-center justify-between px-5 py-3 hover:bg-slate-50 transition-colors">
-                  <div>
-                    <p className="text-sm font-medium text-slate-700">{e.description}</p>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-sm font-bold text-red-600">{mask(e.value)}</span>
-                    <button
-                      onClick={() => removeEntry(e.id)}
-                      onBlur={() => setConfirmDeleteId(null)}
-                      className={`p-1 rounded transition-all text-xs font-medium ${
-                        confirmDeleteId === e.id
-                          ? 'bg-red-600 text-white px-2'
-                          : 'text-slate-300 hover:text-red-500'
-                      }`}
-                    >
-                      {confirmDeleteId === e.id ? 'Confirmar?' : <Trash2 className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {recurringExpenses.map(r => (
-                <div key={r.id} className="flex items-center justify-between px-5 py-3 hover:bg-slate-50 transition-colors bg-indigo-50/20">
-                  <div className="flex items-center gap-2">
-                    <Repeat className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
-                    <div>
-                      <p className="text-sm font-medium text-slate-700">{r.description}</p>
-                      <p className="text-[10px] text-indigo-500 font-medium">Parcela {r.currentInstallment}/{r.installments}</p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-sm font-bold text-red-600">{mask(r.value)}</span>
-                    <button
-                      onClick={() => removeRecurring(r.id)}
-                      onBlur={() => setConfirmDeleteRecurringId(null)}
-                      className={`p-1 rounded transition-all text-xs font-medium ${
-                        confirmDeleteRecurringId === r.id
-                          ? 'bg-red-600 text-white px-2'
-                          : 'text-slate-300 hover:text-red-500'
-                      }`}
-                      title={confirmDeleteRecurringId === r.id ? 'Confirmar exclusão de todas as parcelas' : 'Excluir recorrência'}
-                    >
-                      {confirmDeleteRecurringId === r.id ? 'Excluir todas?' : <Trash2 className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <EntryList
+          title="Receitas extras"
+          icon={<TrendingUp />}
+          tone="income"
+          entries={incomes}
+          recurring={recurringIncomes}
+          total={totalIncome}
+          emptyText="Nenhuma receita extra neste mês"
+          onRemove={removeEntry}
+          onRemoveRecurring={removeRecurring}
+        />
+        <EntryList
+          title="Gastos"
+          icon={<TrendingDown />}
+          tone="expense"
+          entries={expenses}
+          recurring={recurringExpenses}
+          total={totalExpense}
+          emptyText="Nenhum gasto neste mês"
+          onRemove={removeEntry}
+          onRemoveRecurring={removeRecurring}
+        />
       </div>
     </div>
   );

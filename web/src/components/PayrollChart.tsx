@@ -1,32 +1,27 @@
 import React from 'react';
-import { Holerite } from '../types';
 import {
-  PieChart,
-  Pie,
-  Cell,
-  Tooltip,
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
+  Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
+import { BarChart3 } from 'lucide-react';
+import { Holerite } from '../types';
+import { usePrivacy } from '../context/PrivacyContext';
+import {
+  axisTick, chartInitialSize, Card, CardHeader, chartColors, ChartLegend, ChartTooltipCard, EmptyState,
+} from './ui';
 
 interface PayrollChartProps {
   holerite: Holerite;
-  hideValues?: boolean;
 }
 
-const COLOR_NET = '#10B981';
-const COLOR_DISCOUNT = '#F43F5E';
-const COLOR_BAR_BG = '#F1F5F9';
+const truncate = (s: string, max = 18) => (s.length > max ? `${s.substring(0, max - 1)}…` : s);
 
-const PayrollChart: React.FC<PayrollChartProps> = ({ holerite, hideValues = false }) => {
+const PayrollChart: React.FC<PayrollChartProps> = ({ holerite }) => {
+  const { money, percent } = usePrivacy();
+  const bruto = holerite.totais.bruto || 0;
 
   const breakdownData = [
-    { name: 'Líquido', value: holerite.totais.liquido || 0, color: COLOR_NET },
-    { name: 'Descontos', value: holerite.totais.totalDescontos || 0, color: COLOR_DISCOUNT },
+    { name: 'Líquido', value: holerite.totais.liquido || 0, color: chartColors.income },
+    { name: 'Descontos', value: holerite.totais.totalDescontos || 0, color: chartColors.expense },
   ];
 
   const allDeductions = holerite.lancamentos
@@ -34,133 +29,108 @@ const PayrollChart: React.FC<PayrollChartProps> = ({ holerite, hideValues = fals
     .sort((a, b) => b.valor - a.valor);
 
   const topDeductions = allDeductions.slice(0, 5).map(l => ({
-    name: l.descricao.length > 15 ? l.descricao.substring(0, 15) + '...' : l.descricao,
+    name: truncate(l.descricao),
     fullDesc: l.descricao,
     value: l.valor,
   }));
 
-  const otherDeductionsValue = allDeductions.slice(5).reduce((acc, curr) => acc + curr.valor, 0);
-  if (otherDeductionsValue > 0) {
-    topDeductions.push({ name: 'Outros', fullDesc: 'Outros Descontos Menores', value: otherDeductionsValue });
+  const otherValue = allDeductions.slice(5).reduce((acc, curr) => acc + curr.valor, 0);
+  if (otherValue > 0) {
+    topDeductions.push({ name: 'Outros', fullDesc: 'Outros descontos', value: otherValue });
   }
 
-  const formatCurrency = (val: number) =>
-    val.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const shareOfGross = (v: number) => percent(bruto > 0 ? (v / bruto) * 100 : 0);
 
-  const CustomTooltipDonut = ({ active, payload }: any) => {
-    if (active && payload?.length) {
-      return (
-        <div className="bg-white p-3 border border-slate-200 shadow-lg rounded-lg">
-          <p className="text-xs font-semibold text-slate-500 uppercase">{payload[0].name}</p>
-          <p className="text-sm font-bold text-slate-800">{hideValues ? 'R$ ••••••' : formatCurrency(payload[0].value)}</p>
-          <p className="text-xs text-slate-400 mt-1">
-            {hideValues ? '••%' : `${((payload[0].value / (holerite.totais.bruto || 1)) * 100).toFixed(1)}% do Bruto`}
-          </p>
-        </div>
-      );
-    }
-    return null;
+  const DonutTooltip = ({ active, payload }: any) => {
+    if (!active || !payload?.length) return null;
+    const item = payload[0];
+    return (
+      <ChartTooltipCard
+        rows={[{ label: item.name, value: money(item.value), color: item.payload.color }]}
+        note={`${shareOfGross(item.value)} do bruto`}
+      />
+    );
   };
 
-  const CustomTooltipBar = ({ active, payload }: any) => {
-    if (active && payload?.length) {
-      const data = payload[0].payload;
-      return (
-        <div className="bg-white p-3 border border-slate-200 shadow-lg rounded-lg">
-          <p className="text-xs font-semibold text-slate-500 uppercase">{data.fullDesc}</p>
-          <p className="text-sm font-bold text-slate-800">{hideValues ? 'R$ ••••••' : formatCurrency(payload[0].value)}</p>
-        </div>
-      );
-    }
-    return null;
+  const BarTooltip = ({ active, payload }: any) => {
+    if (!active || !payload?.length) return null;
+    const data = payload[0].payload;
+    return (
+      <ChartTooltipCard
+        title={data.fullDesc}
+        rows={[{ label: 'Valor', value: money(data.value), color: chartColors.expense }]}
+        note={`${shareOfGross(data.value)} do bruto`}
+      />
+    );
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-
-      {/* Donut */}
-      <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 flex flex-col justify-between">
-        <div>
-          <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Destinação do Bruto</h3>
-          <p className="text-xs text-slate-400">Distribuição entre valor líquido recebido e descontos totais.</p>
-        </div>
-        <div className="h-64 w-full relative mt-4">
-          <ResponsiveContainer width="100%" height="100%">
-            <PieChart>
-              <Pie
-                data={breakdownData}
-                cx="50%"
-                cy="50%"
-                innerRadius={60}
-                outerRadius={80}
-                paddingAngle={5}
-                dataKey="value"
-                stroke="none"
-                cornerRadius={5}
-              >
-                {breakdownData.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={entry.color} />
-                ))}
-              </Pie>
-              <Tooltip content={<CustomTooltipDonut />} />
-            </PieChart>
-          </ResponsiveContainer>
-          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-            <span className="text-xs text-slate-400 font-medium">Bruto Total</span>
-            <span className="text-lg font-bold text-slate-800">{hideValues ? 'R$ ••••••' : formatCurrency(holerite.totais.bruto || 0)}</span>
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      <Card className="flex flex-col">
+        <CardHeader title="Destinação do bruto" description="Quanto do bruto virou líquido e quanto foi descontado." />
+        <div className="flex flex-1 flex-col justify-center px-5 pt-2 pb-5">
+          <div className="relative h-56 w-full">
+            <ResponsiveContainer initialDimension={chartInitialSize} width="100%" height="100%">
+              <PieChart>
+                <Pie
+                  data={breakdownData}
+                  cx="50%"
+                  cy="50%"
+                  innerRadius={64}
+                  outerRadius={84}
+                  paddingAngle={3}
+                  dataKey="value"
+                  stroke="none"
+                  cornerRadius={4}
+                >
+                  {breakdownData.map(entry => (
+                    <Cell key={entry.name} fill={entry.color} />
+                  ))}
+                </Pie>
+                <Tooltip content={<DonutTooltip />} />
+              </PieChart>
+            </ResponsiveContainer>
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+              <span className="text-xs text-slate-500">Bruto total</span>
+              <span className="text-lg font-semibold text-slate-900 tabular-nums">{money(bruto)}</span>
+            </div>
+          </div>
+          <div className="mt-2 flex justify-center">
+            <ChartLegend items={breakdownData.map(d => ({ label: `${d.name} · ${shareOfGross(d.value)}`, color: d.color }))} />
           </div>
         </div>
-        <div className="flex justify-center gap-6 mt-2">
-          {breakdownData.map((item, idx) => (
-            <div key={idx} className="flex items-center gap-2">
-              <div className="w-3 h-3 rounded-full" style={{ backgroundColor: item.color }}></div>
-              <span className="text-xs font-medium text-slate-600">{item.name}</span>
-            </div>
-          ))}
-        </div>
-      </div>
+      </Card>
 
-      {/* Horizontal Bars */}
-      <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 lg:col-span-2 flex flex-col">
-        <div className="mb-6">
-          <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Maiores Descontos</h3>
-          <p className="text-xs text-slate-400">Ranking dos principais impactos na folha de pagamento.</p>
-        </div>
-        <div className="flex-1 w-full min-h-[250px]">
+      <Card className="flex flex-col lg:col-span-2">
+        <CardHeader title="Maiores descontos" description="Itens que mais pesam na folha deste mês." />
+        <div className="min-h-64 flex-1 px-3 py-4">
           {topDeductions.length > 0 ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={topDeductions}
-                layout="vertical"
-                margin={{ top: 5, right: 30, left: 10, bottom: 5 }}
-                barSize={20}
-              >
-                <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e2e8f0" />
+            <ResponsiveContainer initialDimension={chartInitialSize} width="100%" height="100%" minHeight={240}>
+              <BarChart data={topDeductions} layout="vertical" margin={{ top: 0, right: 16, left: 0, bottom: 0 }} barSize={18}>
+                <CartesianGrid horizontal={false} stroke={chartColors.grid} strokeDasharray="3 3" />
                 <XAxis type="number" hide />
                 <YAxis
                   type="category"
                   dataKey="name"
-                  width={120}
-                  tick={{ fontSize: 12, fill: '#64748b', fontWeight: 500 }}
+                  width={136}
+                  tick={axisTick}
                   axisLine={false}
                   tickLine={false}
                 />
-                <Tooltip content={<CustomTooltipBar />} cursor={{ fill: '#f8fafc' }} />
+                <Tooltip content={<BarTooltip />} cursor={{ fill: chartColors.cursor }} />
                 <Bar
                   dataKey="value"
-                  fill={COLOR_DISCOUNT}
-                  radius={[0, 4, 4, 0] as [number, number, number, number]}
-                  background={{ fill: COLOR_BAR_BG, radius: 4 }}
+                  fill={chartColors.expense}
+                  radius={[0, 4, 4, 0]}
+                  background={{ fill: chartColors.track, radius: 4 }}
                 />
               </BarChart>
             </ResponsiveContainer>
           ) : (
-            <div className="h-full flex items-center justify-center text-slate-400 text-sm">
-              Sem descontos registrados.
-            </div>
+            <EmptyState compact icon={<BarChart3 />} title="Sem descontos neste holerite" />
           )}
         </div>
-      </div>
+      </Card>
     </div>
   );
 };
